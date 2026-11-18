@@ -146,6 +146,8 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
  * vxrm and vxsat from QEMU's dynamic vector/CSR features. */
 #define CAP_RISCV_FP (1ull << 25)
 #define CAP_RISCV_ECALL (1ull << 26)
+/* Paired linux-user translator ends every LR/SC translation block. */
+#define CAP_RISCV_LRSC_TB_END (1ull << 27)
 #define EVENT_RISCV_ECALL_ENTRY 7u
 #define EVENT_RISCV_ECALL_SUCCESSOR 8u
 #define RISCV_ECALL_OPCODE 0x00000073u
@@ -741,7 +743,7 @@ static void initialize_vcpu(qemu_plugin_id_t id, unsigned int vcpu_index)
             g_autofree char *name = g_strdup_printf("v%d", i);
             vector &= g_hash_table_lookup(registers, name) != NULL;
         }
-        if (integer) capabilities |= CAP_INTEGER | CAP_RISCV_ECALL;
+        if (integer) capabilities |= CAP_INTEGER | CAP_RISCV_ECALL | CAP_RISCV_LRSC_TB_END;
         if (status) capabilities |= CAP_STATUS;
         if (fp && status) capabilities |= CAP_RISCV_FP;
         if (vector) capabilities |= CAP_VECTOR;
