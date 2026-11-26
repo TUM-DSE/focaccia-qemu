@@ -1687,6 +1687,7 @@ static void send_event_wait(unsigned int cpu_index, uint8_t kind, uint64_t pc,
                        const uint8_t value[16], bool automatic)
 {
     uint8_t event[EVENT_SIZE] = {0};
+    run_region_active = false;
     footprint_drained = false;
     event[0] = kind;
     event[1] = automatic;
@@ -1789,10 +1790,11 @@ static void execute_translation_block(unsigned int cpu_index, void *userdata)
             run_region[run_region_index].instruction_count ==
                 metadata->instruction_count;
         if (!store_footprint_count && matches && !metadata->svc) {
-            if (event_sequence == UINT64_MAX) {
-                protocol_failure("run-region event sequence overflow");
+            if (event_sequence == UINT64_MAX || event_epoch == UINT64_MAX) {
+                protocol_failure("run-region event identity overflow");
             }
             event_sequence++;
+            event_epoch++;
             run_region_index++;
             skip_boundary = true;
         } else {
