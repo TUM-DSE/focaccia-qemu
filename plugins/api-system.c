@@ -65,6 +65,16 @@ bool qemu_plugin_private_ram_snapshot(GArray *mappings, GByteArray *memory,
     return false;
 }
 
+bool qemu_plugin_private_writable_ram_snapshot(GArray *mappings, GByteArray *memory,
+                                              uint64_t max_bytes, uint32_t max_mappings,
+                                              uint64_t *generation)
+{
+    g_array_set_size(mappings, 0);
+    g_byte_array_set_size(memory, 0);
+    *generation = 0;
+    return false;
+}
+
 /*
  * In system mode we cannot trace the binary being executed so the
  * helpers all return NULL/0.

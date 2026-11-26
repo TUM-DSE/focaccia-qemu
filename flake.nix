@@ -2,7 +2,7 @@
   description = "QEMU with Focaccia plugins";
 
   inputs = {
-    self.submodules = true;
+    self.submodules = false;
 
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 

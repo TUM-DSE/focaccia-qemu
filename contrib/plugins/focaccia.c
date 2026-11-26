@@ -56,6 +56,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 #define CAP_PINNED_VDSO (1ull << 9)
 #define CAP_PRIVATE_RAM (1ull << 10)
 #define CAP_EXTERNAL_PRIVATE_RAM (1ull << 11)
+#define CAP_WRITABLE_PRIVATE_RAM (1ull << 21)
 #define CAP_PRIVATE_ATOMIC_ENV (1ull << 13)
 #define MAX_PRIVATE_RAM_BYTES (64u * 1024u * 1024u)
 #define MAX_PRIVATE_RAM_INVENTORY_BYTES (UINT64_C(1) << 30)
@@ -91,6 +92,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 #define COMMAND_PIN_VDSO 10u
 #define COMMAND_PRIVATE_RAM 11u
 #define COMMAND_PRIVATE_INVENTORY 12u
+#define COMMAND_WRITABLE_PRIVATE_RAM 21u
 #define COMMAND_VERIFY_INVENTORY 13u
 #define CAP_BTI_PAGE (1ull << 12)
 #define COMMAND_OBSERVE_BTI_PAGE 14u
@@ -612,7 +614,7 @@ static void initialize_vcpu(qemu_plugin_id_t id, unsigned int vcpu_index)
         target_endianness == TARGET_LITTLE_ENDIAN) {
         capabilities |= CAP_PINNED_VDSO;
 #ifdef __linux__
-        capabilities |= CAP_BTI_PAGE | CAP_PRIVATE_RAM | CAP_EXTERNAL_PRIVATE_RAM;
+        capabilities |= CAP_BTI_PAGE | CAP_PRIVATE_RAM | CAP_EXTERNAL_PRIVATE_RAM | CAP_WRITABLE_PRIVATE_RAM;
 #endif
     }
     if (strcmp(target_name, "x86_64") == 0) {
@@ -623,7 +625,7 @@ static void initialize_vcpu(qemu_plugin_id_t id, unsigned int vcpu_index)
          * also certifies address-space generations for reusable snapshot
          * plans, and the atomic environment needs its no-host-tamper launch
          * profile, so both stay bound to the atomic-* options. */
-        if (online_blocks) capabilities |= CAP_PRIVATE_RAM;
+        if (online_blocks) capabilities |= CAP_PRIVATE_RAM | CAP_WRITABLE_PRIVATE_RAM;
         if (online_blocks && atomic_model_present && atomic_profile_present && atomic_no_host_tamper) {
             capabilities |= CAP_EXTERNAL_PRIVATE_RAM | CAP_PRIVATE_ATOMIC_ENV;
         }
@@ -1014,19 +1016,22 @@ static void verify_private_inventory(const uint8_t *command)
 
 #include "focaccia-atomic.h"
 
-static void send_private_ram(const uint8_t *command)
+static void send_private_ram(const uint8_t *command, bool writable_only)
 {
     uint64_t sequence = get_u64_le(command + 8), epoch = get_u64_le(command + 16);
     uint64_t budget = get_u64_le(command + 24), generation = 0;
-    if (!online_blocks || !(capabilities & CAP_PRIVATE_RAM) ||
+    if (!online_blocks || !(capabilities & (writable_only ? CAP_WRITABLE_PRIVATE_RAM : CAP_PRIVATE_RAM)) ||
         sequence != event_sequence || epoch != event_epoch ||
         budget == 0 || budget > MAX_PRIVATE_RAM_BYTES) {
         protocol_failure("private RAM request lacks paused boundary identity/budget");
     }
     g_autoptr(GArray) mappings = g_array_new(false, false, sizeof(qemu_plugin_guest_mapping));
     g_autoptr(GByteArray) memory = g_byte_array_new();
-    bool captured = qemu_plugin_private_ram_snapshot(mappings, memory, budget,
-                                                    MAX_PRIVATE_RAM_MAPPINGS, &generation);
+    bool captured = writable_only ?
+        qemu_plugin_private_writable_ram_snapshot(mappings, memory, budget,
+                                                  MAX_PRIVATE_RAM_MAPPINGS, &generation) :
+        qemu_plugin_private_ram_snapshot(mappings, memory, budget,
+                                         MAX_PRIVATE_RAM_MAPPINGS, &generation);
     if (sequence != event_sequence || epoch != event_epoch) {
         protocol_failure("private RAM event identity changed during capture");
     }
@@ -1036,7 +1041,7 @@ static void send_private_ram(const uint8_t *command)
     put_u64_le(header + 24, epoch);
     put_u64_le(header + 32, captured ? generation : 0);
     put_u32_le(header + 40, captured ? mappings->len : 0);
-    put_u32_le(header + 44, captured ? 1 : 0); /* Complete private guest RAM. */
+    put_u32_le(header + 44, captured ? (writable_only ? 3 : 1) : 0); /* Complete private guest RAM / writable subset. */
     put_u64_le(header + 48, captured ? memory->len : 0);
     if (!write_full(socket_fd, header, sizeof(header))) protocol_failure("private RAM header send failed");
     if (!captured) return;
@@ -1496,7 +1501,10 @@ static void command_loop(unsigned int cpu_index)
             pin_initial_vdso(command);
             break;
         case COMMAND_PRIVATE_RAM:
-            send_private_ram(command);
+            send_private_ram(command, false);
+            break;
+        case COMMAND_WRITABLE_PRIVATE_RAM:
+            send_private_ram(command, true);
             break;
         case COMMAND_PRIVATE_INVENTORY:
             send_private_inventory(command);

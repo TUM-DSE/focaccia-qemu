@@ -969,6 +969,14 @@ bool qemu_plugin_private_ram_snapshot(GArray *mappings, GByteArray *memory,
                                      uint64_t max_bytes, uint32_t max_mappings,
                                      uint64_t *generation);
 
+/* Complete private guest RAM snapshot restricted to guest-writable
+ * PAGE_WRITE_ORG mappings. Non-writable private ranges are validated for ownership but no
+ * mapping descriptors or bytes are returned for them. */
+QEMU_PLUGIN_API
+bool qemu_plugin_private_writable_ram_snapshot(GArray *mappings, GByteArray *memory,
+                                              uint64_t max_bytes, uint32_t max_mappings,
+                                              uint64_t *generation);
+
 /* Metadata only: never claims bytes captured. All private guest ranges and
  * checked linear g2h host spans, under mmap_lock, with a generation identity.
  * Consumer must hold the paused event and revalidate the certificate after
