@@ -103,6 +103,10 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 #define CAP_GUEST_LOGICAL_SIGNAL_V2 (1ull << 16)
 #define COMMAND_GUEST_LOGICAL_SIGNAL_V2 18u
 #define COMMAND_BATCH_CAPTURE 21u
+#define COMMAND_RUN_REGION 22u
+#define CAP_RUN_REGION (1ull << 22)
+#define MAX_RUN_REGION_TBS 64u
+#define RUN_REGION_ENTRY_SIZE 24u
 #define BATCH_CAPTURE_HEADER_SIZE 32u
 #define MAX_BATCH_REGISTERS 128u
 #define MAX_BATCH_MEMORY 256u
@@ -168,6 +172,7 @@ typedef struct {
     uint64_t last_pc;
     uint64_t instruction_count;
     bool pinned_vdso;
+    bool svc;
     uint8_t code_sha256[32];
 } TranslationBlockMetadata;
 
@@ -280,6 +285,12 @@ static bool at_tb_boundary;
 static uint8_t current_event_kind;
 static uint64_t current_event_pc;
 static unsigned int current_event_vcpu;
+typedef struct {
+    uint64_t expected_pc, last_pc, instruction_count;
+} RunRegionEntry;
+static RunRegionEntry run_region[MAX_RUN_REGION_TBS];
+static uint32_t run_region_count, run_region_index;
+static bool run_region_active;
 
 static GHashTable *registers;
 static struct qemu_plugin_scoreboard *scoreboard;
@@ -608,6 +619,9 @@ static void initialize_vcpu(qemu_plugin_id_t id, unsigned int vcpu_index)
     }
     capabilities = CAP_PC | CAP_BOUNDARY_SNAPSHOTS | CAP_MEMORY_PERMISSIONS |
         CAP_PLAN_RECLAMATION | CAP_BATCH_CAPTURE;
+    if (online_blocks && online_store_footprint) {
+        capabilities |= CAP_RUN_REGION;
+    }
     if (online_blocks && strcmp(target_name, "aarch64") == 0 &&
         target_endianness == TARGET_LITTLE_ENDIAN) {
         capabilities |= CAP_GUEST_LOGICAL_SIGNAL | CAP_GUEST_LOGICAL_SIGNAL_V2;
@@ -1606,6 +1620,40 @@ static void command_loop(unsigned int cpu_index)
         case COMMAND_DRAIN_STORE_FOOTPRINT:
             drain_store_footprint(command);
             break;
+        case COMMAND_RUN_REGION: {
+            uint64_t count = get_u64_le(command + 8);
+            uint8_t payload[MAX_RUN_REGION_TBS * RUN_REGION_ENTRY_SIZE];
+            if (!online_blocks || !online_store_footprint ||
+                !(capabilities & CAP_RUN_REGION) || !at_tb_boundary ||
+                current_event_kind != EVENT_TRANSLATION_BLOCK ||
+                current_event_vcpu != cpu_index || !footprint_drained ||
+                store_footprint_count != 0 || pending_svc || run_region_active ||
+                count == 0 || count > MAX_RUN_REGION_TBS) {
+                protocol_failure("invalid run-region command state or count");
+            }
+            for (size_t index = 16; index < COMMAND_SIZE; index++) {
+                if (command[index] != 0) {
+                    protocol_failure("run-region reserved bytes are nonzero");
+                }
+            }
+            size_t payload_size = (size_t)count * RUN_REGION_ENTRY_SIZE;
+            if (!read_full(socket_fd, payload, payload_size)) {
+                protocol_failure("short run-region descriptor payload");
+            }
+            for (uint32_t index = 0; index < count; index++) {
+                const uint8_t *entry = payload +
+                    (size_t)index * RUN_REGION_ENTRY_SIZE;
+                run_region[index] = (RunRegionEntry) {
+                    get_u64_le(entry), get_u64_le(entry + 8),
+                    get_u64_le(entry + 16),
+                };
+            }
+            run_region_count = count;
+            run_region_index = 0;
+            run_region_active = true;
+            at_tb_boundary = false;
+            return;
+        }
         case COMMAND_STEP:
             clear_private_inventory();
             if (online_store_footprint && !footprint_drained) {
@@ -1671,6 +1719,7 @@ static void observe_async_signal(unsigned int cpu_index, uint32_t stage,
 {
     (void)userdata;
     if (finished) return;
+    run_region_active = false;
     if (!async_signal_enabled || cpu_index || !event_sequence || !state ||
         state->version != 1 || stage < 1 || stage > 6 ||
         state->valid != (stage <= 3 ? 7u : 5u))
@@ -1729,8 +1778,28 @@ static void flush_pending_events(unsigned int cpu_index, uint64_t successor_pc)
 static void execute_translation_block(unsigned int cpu_index, void *userdata)
 {
     TranslationBlockMetadata *metadata = userdata;
+    bool skip_boundary = false;
     if (finished) return;
     if (metadata->pinned_vdso) verify_pinned_vdso();
+
+    if (run_region_active) {
+        bool matches = run_region_index < run_region_count &&
+            run_region[run_region_index].expected_pc == metadata->first_pc &&
+            run_region[run_region_index].last_pc == metadata->last_pc &&
+            run_region[run_region_index].instruction_count ==
+                metadata->instruction_count;
+        if (!store_footprint_count && matches && !metadata->svc) {
+            if (event_sequence == UINT64_MAX) {
+                protocol_failure("run-region event sequence overflow");
+            }
+            event_sequence++;
+            run_region_index++;
+            skip_boundary = true;
+        } else {
+            run_region_active = false;
+            flush_pending_events(cpu_index, metadata->first_pc);
+        }
+    }
 
     if (dmb_trace_enabled) {
         FocDmbTrace *swap = dmb_frozen;
@@ -1742,6 +1811,11 @@ static void execute_translation_block(unsigned int cpu_index, void *userdata)
     boundary_pc = metadata->first_pc;
     at_tb_boundary = true;
     SnapshotPlan *plan = g_hash_table_lookup(snapshot_plans, &boundary_pc);
+    if (skip_boundary) {
+        at_tb_boundary = false;
+        previous_boundary_pc = boundary_pc;
+        return;
+    }
     if (automatic_snapshots && plan != NULL && plan->memory_count == 0 &&
         plan->predecessor_pc == previous_boundary_pc) {
         uint8_t command[COMMAND_SIZE] = { COMMAND_CAPTURE_PLAN };
@@ -1774,7 +1848,7 @@ static void execute_instruction(unsigned int cpu_index, void *userdata)
 
     if (!online_blocks) {
         flush_pending_events(cpu_index, metadata->address);
-    } else {
+    } else if (!run_region_active) {
         /* Preserve program order for stores followed by another instruction in
          * the same TB.  Final stores are flushed by the next TB callback. */
         for (guint index = 0; index < pending_stores->len; index++) {
@@ -1785,6 +1859,7 @@ static void execute_instruction(unsigned int cpu_index, void *userdata)
         g_array_set_size(pending_stores, 0);
     }
     if (metadata->svc) {
+        run_region_active = false;
         uint64_t number = read_register_u64("x8");
         uint64_t argument = read_register_u64("x0");
         send_event(cpu_index, EVENT_AARCH64_SVC_ENTRY, metadata->address,
@@ -1793,6 +1868,7 @@ static void execute_instruction(unsigned int cpu_index, void *userdata)
         pending_svc_pc = metadata->address;
     }
     if (metadata->cutpoint) {
+        run_region_active = false;
         send_event(cpu_index, EVENT_CUTPOINT, metadata->address, 0, 0, 0, NULL);
     }
 }
@@ -1816,6 +1892,7 @@ static void syscall_entry(qemu_plugin_id_t id, unsigned int cpu_index,
         if (number != 334 && !qemu_private_atomic_sync_syscall(number, argument1, argument2)) atomic_policy_valid = false;
     }
     if (!online_blocks || finished) return;
+    run_region_active = false;
     if (pending_svc) protocol_failure("nested online syscall entry");
     send_event(cpu_index, EVENT_AARCH64_SVC_ENTRY, online_tb_last_pc,
                argument0, 0, (uint64_t)number, NULL);
@@ -1960,6 +2037,15 @@ static void instrument_translation_block(
             }
             block->last_pc = address;
             expected_address = address + instruction_size;
+            if (strcmp(target_name, "aarch64") == 0) {
+                uint32_t opcode;
+                if (qemu_plugin_insn_data(
+                        qemu_plugin_tb_get_insn(translation_block, index),
+                        &opcode, sizeof(opcode)) == sizeof(opcode) &&
+                    (opcode & 0xffe0001fu) == 0xd4000001u) {
+                    block->svc = true;
+                }
+            }
             if (dmb_trace_enabled) {
                 struct qemu_plugin_insn *insn = qemu_plugin_tb_get_insn(translation_block, index);
                 uint8_t bytes[4];
