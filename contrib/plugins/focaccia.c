@@ -102,6 +102,11 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 #define GUEST_SIGNAL_RESPONSE_SIZE 88u
 #define CAP_GUEST_LOGICAL_SIGNAL_V2 (1ull << 16)
 #define COMMAND_GUEST_LOGICAL_SIGNAL_V2 18u
+#define COMMAND_BATCH_CAPTURE 21u
+#define BATCH_CAPTURE_HEADER_SIZE 32u
+#define MAX_BATCH_REGISTERS 32u
+#define MAX_BATCH_MEMORY 32u
+#define MAX_BATCH_MEMORY_BYTES 65536u
 #define GUEST_SIGNAL_V2_RESPONSE_SIZE 120u
 #define BTI_PAGE_RESPONSE_SIZE 64u
 #define CAP_DMB_TRACE (1ull << 17)
@@ -110,6 +115,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 #define DMB_TRACE_ROW_SIZE 80u
 #define CAP_ASYNC_SIGNAL_TRACE (1ull << 18)
 #define CAP_DMB_SVC_PREFIX (1ull << 19)
+#define CAP_BATCH_CAPTURE (1ull << 20)
 #define COMMAND_ASYNC_SIGNAL_TRACE 20u
 #define ASYNC_SIGNAL_HEADER_SIZE 96u
 
@@ -600,7 +606,8 @@ static void initialize_vcpu(qemu_plugin_id_t id, unsigned int vcpu_index)
     if (g_hash_table_lookup(registers, pc_register) == NULL) {
         protocol_failure("program counter register is unavailable");
     }
-    capabilities = CAP_PC | CAP_BOUNDARY_SNAPSHOTS | CAP_MEMORY_PERMISSIONS | CAP_PLAN_RECLAMATION;
+    capabilities = CAP_PC | CAP_BOUNDARY_SNAPSHOTS | CAP_MEMORY_PERMISSIONS |
+        CAP_PLAN_RECLAMATION | CAP_BATCH_CAPTURE;
     if (online_blocks && strcmp(target_name, "aarch64") == 0 &&
         target_endianness == TARGET_LITTLE_ENDIAN) {
         capabilities |= CAP_GUEST_LOGICAL_SIGNAL | CAP_GUEST_LOGICAL_SIGNAL_V2;
@@ -1471,6 +1478,68 @@ static void observe_dmb_trace(const uint8_t command[COMMAND_SIZE],
     }
 }
 
+/* Batch wire format: the 32-byte command carries sequence, epoch, and two
+ * u32 counts, followed by 16-byte register names and (address, size) u64
+ * memory descriptors. The response header echoes identity/counts, then reuses
+ * the standalone register and memory response frames in request order. */
+static void capture_batch(unsigned int cpu_index, const uint8_t *command)
+{
+    uint8_t request[16 * (MAX_BATCH_REGISTERS + MAX_BATCH_MEMORY)];
+    uint8_t response[BATCH_CAPTURE_HEADER_SIZE] = {0};
+    uint32_t register_count = get_u32_le(command + 24);
+    uint32_t memory_count = get_u32_le(command + 28);
+    uint64_t total_memory = 0;
+    size_t request_size;
+
+    if (cpu_index != current_event_vcpu ||
+        get_u64_le(command + 8) != event_sequence ||
+        get_u64_le(command + 16) != event_epoch ||
+        register_count > MAX_BATCH_REGISTERS ||
+        memory_count > MAX_BATCH_MEMORY) {
+        protocol_failure("stale event or invalid batch capture counts");
+    }
+    request_size = (size_t)register_count * 16 + (size_t)memory_count * 16;
+    if (request_size && !read_full(socket_fd, request, request_size)) {
+        protocol_failure("short batch capture request");
+    }
+    for (uint32_t i = 0; i < register_count; i++) {
+        const uint8_t *name = request + (size_t)i * 16;
+        if (name[0] == '\0' || memchr(name, '\0', 15) == NULL) {
+            protocol_failure("malformed batch register name");
+        }
+    }
+    for (uint32_t i = 0; i < memory_count; i++) {
+        const uint8_t *range = request + (size_t)register_count * 16 + (size_t)i * 16;
+        uint64_t address = get_u64_le(range);
+        uint64_t size = get_u64_le(range + 8);
+        if (!size || size > MAX_BATCH_MEMORY_BYTES ||
+            address > UINT64_MAX - size ||
+            total_memory > MAX_BATCH_MEMORY_BYTES - size) {
+            protocol_failure("invalid or excessive batch memory range");
+        }
+        total_memory += size;
+    }
+
+    put_u32_le(response + 4, register_count);
+    put_u32_le(response + 8, memory_count);
+    put_u64_le(response + 16, event_sequence);
+    put_u64_le(response + 24, event_epoch);
+    if (!write_full(socket_fd, response, sizeof(response))) {
+        protocol_failure("unable to send batch capture header");
+    }
+    for (uint32_t i = 0; i < register_count; i++) {
+        uint8_t single[COMMAND_SIZE] = { COMMAND_READ_REGISTER };
+        memcpy(single + 8, request + (size_t)i * 16, 16);
+        send_register(cpu_index, single);
+    }
+    for (uint32_t i = 0; i < memory_count; i++) {
+        const uint8_t *range = request + (size_t)register_count * 16 + (size_t)i * 16;
+        uint8_t single[COMMAND_SIZE] = { COMMAND_READ_MEMORY };
+        memcpy(single + 8, range, 16);
+        send_memory(single);
+    }
+}
+
 static void command_loop(unsigned int cpu_index)
 {
     uint8_t command[COMMAND_SIZE];
@@ -1488,6 +1557,9 @@ static void command_loop(unsigned int cpu_index)
             break;
         case COMMAND_READ_MEMORY:
             send_memory(command);
+            break;
+        case COMMAND_BATCH_CAPTURE:
+            capture_batch(cpu_index, command);
             break;
         case COMMAND_MEMORY_PERMISSIONS:
             send_memory_permissions(command);
