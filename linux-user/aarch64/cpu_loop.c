@@ -25,6 +25,7 @@
 #include "qemu/guest-random.h"
 #include "semihosting/common-semi.h"
 #include "target/arm/syndrome.h"
+#include "../focaccia-rq6-inject.h"
 #include "target/arm/cpu-features.h"
 
 /* AArch64 main loop */
@@ -44,6 +45,15 @@ void cpu_loop(CPUARMState *env)
         case EXCP_SWI:
             /* On syscall, PSTATE.ZA is preserved, PSTATE.SM is cleared. */
             aarch64_set_svcr(env, 0, R_SVCR_SM_MASK);
+#ifdef FOCACCIA_RQ6_INJECT_KIND
+            if (env->xregs[8] == TARGET_NR_read
+                && focaccia_rq6_fire(FOCACCIA_RQ6_READ_DESCRIPTOR)) {
+                int duplicate = fcntl((int)env->xregs[0], F_DUPFD_CLOEXEC, 64);
+                if (duplicate >= 0) {
+                    env->xregs[0] = duplicate;
+                }
+            }
+#endif
             ret = do_syscall(env,
                              env->xregs[8],
                              env->xregs[0],

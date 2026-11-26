@@ -90,6 +90,17 @@
         regressionPatch = ./issue-364.patch;
         regressionIssue = 364;
       };
+      # RQ6 application experiment: one deterministic platform error at the
+      # N-th occurrence of an external interaction (linux-user/focaccia-rq6-inject.h).
+      # Consumers choose N (and the offset/register) by overriding
+      # NIX_CFLAGS_COMPILE; the defaults below inject at the first occurrence.
+      mk-rq6-injected = name: kind: (mk-focaccia-qemu {
+        pname = "qemu-focaccia-rq6-${name}-injected";
+      }).overrideAttrs (old: {
+        NIX_CFLAGS_COMPILE = "-DFOCACCIA_RQ6_INJECT_KIND=${toString kind} "
+          + "-DFOCACCIA_RQ6_INJECT_NTH=1";
+        passthru = old.passthru // { focacciaRq6Injection = name; };
+      });
       injectedQemu2419 = mk-focaccia-qemu {
         pname = "qemu-focaccia-2419-injected";
         regressionPatch = ./issue-2419.patch;
@@ -104,6 +115,9 @@
         with-focaccia-plugin-2248 = injectedQemu;
         with-focaccia-plugin-364 = injectedQemu364;
         with-focaccia-plugin-2419 = injectedQemu2419;
+        with-focaccia-plugin-rq6-read-descriptor = mk-rq6-injected "read-descriptor" 1;
+        with-focaccia-plugin-rq6-sendto-byte = mk-rq6-injected "sendto-byte" 2;
+        with-focaccia-plugin-rq6-sigreturn-register = mk-rq6-injected "sigreturn-register" 3;
 
         plugin-source = pkgs.runCommand "focaccia-qemu-plugin-source" { } ''
           mkdir -p "$out/contrib/plugins"

@@ -17,6 +17,7 @@
  *  along with this program; if not, see <http://www.gnu.org/licenses/>.
  */
 #include "qemu/osdep.h"
+#include "../focaccia-rq6-inject.h"
 #include "qemu.h"
 #include "user-internals.h"
 #include "signal-common.h"
@@ -352,6 +353,11 @@ static void target_restore_general_frame(CPUARMState *env,
         __get_user(env->xregs[i], &sf->uc.tuc_mcontext.regs[i]);
     }
 
+#ifdef FOCACCIA_RQ6_INJECT_KIND
+    if (focaccia_rq6_fire(FOCACCIA_RQ6_SIGRETURN_REGISTER)) {
+        env->xregs[FOCACCIA_RQ6_INJECT_REGISTER] ^= 1;
+    }
+#endif
     __get_user(env->xregs[31], &sf->uc.tuc_mcontext.sp);
     __get_user(env->pc, &sf->uc.tuc_mcontext.pc);
     __get_user(pstate, &sf->uc.tuc_mcontext.pstate);

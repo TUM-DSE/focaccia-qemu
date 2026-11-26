@@ -18,6 +18,7 @@
  */
 #define _ATFILE_SOURCE
 #include "qemu/osdep.h"
+#include "focaccia-rq6-inject.h"
 #include "qemu/cutils.h"
 #include "qemu/path.h"
 #include "qemu/memfd.h"
@@ -3598,6 +3599,17 @@ static abi_long do_sendto(int fd, abi_ulong msg, size_t len, int flags,
             goto fail;
         }
     }
+#ifdef FOCACCIA_RQ6_INJECT_KIND
+    if (len > 0 && focaccia_rq6_fire(FOCACCIA_RQ6_SENDTO_BYTE)) {
+        size_t offset = FOCACCIA_RQ6_INJECT_OFFSET < len ? FOCACCIA_RQ6_INJECT_OFFSET : len - 1;
+        if (!copy_msg) {
+            copy_msg = host_msg;
+            host_msg = g_malloc(len);
+            memcpy(host_msg, copy_msg, len);
+        }
+        ((unsigned char *)host_msg)[offset] ^= 0x01;
+    }
+#endif
     if (target_addr) {
         addr = alloca(addrlen+1);
         ret = target_to_host_sockaddr(fd, addr, target_addr, addrlen);
