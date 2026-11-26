@@ -115,7 +115,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 #define DMB_TRACE_ROW_SIZE 80u
 #define CAP_ASYNC_SIGNAL_TRACE (1ull << 18)
 #define CAP_DMB_SVC_PREFIX (1ull << 19)
-#define CAP_BATCH_CAPTURE (1ull << 20)
+#define CAP_BATCH_CAPTURE (1ull << 21)
 #define COMMAND_ASYNC_SIGNAL_TRACE 20u
 #define ASYNC_SIGNAL_HEADER_SIZE 96u
 
