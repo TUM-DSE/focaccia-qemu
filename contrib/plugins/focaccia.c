@@ -619,7 +619,10 @@ static void initialize_vcpu(qemu_plugin_id_t id, unsigned int vcpu_index)
     }
     capabilities = CAP_PC | CAP_BOUNDARY_SNAPSHOTS | CAP_MEMORY_PERMISSIONS |
         CAP_PLAN_RECLAMATION | CAP_BATCH_CAPTURE;
-    if (online_blocks && online_store_footprint) {
+    if (online_blocks && online_store_footprint &&
+        strcmp(target_name, "aarch64") == 0 &&
+        target_endianness == TARGET_LITTLE_ENDIAN && !dmb_trace_enabled &&
+        !async_signal_enabled && !automatic_snapshots) {
         capabilities |= CAP_RUN_REGION;
     }
     if (online_blocks && strcmp(target_name, "aarch64") == 0 &&
@@ -1624,11 +1627,15 @@ static void command_loop(unsigned int cpu_index)
             uint64_t count = get_u64_le(command + 8);
             uint8_t payload[MAX_RUN_REGION_TBS * RUN_REGION_ENTRY_SIZE];
             if (!online_blocks || !online_store_footprint ||
+                strcmp(target_name, "aarch64") != 0 ||
+                target_endianness != TARGET_LITTLE_ENDIAN || dmb_trace_enabled ||
+                async_signal_enabled || automatic_snapshots ||
                 !(capabilities & CAP_RUN_REGION) || !at_tb_boundary ||
                 current_event_kind != EVENT_TRANSLATION_BLOCK ||
                 current_event_vcpu != cpu_index || !footprint_drained ||
                 store_footprint_count != 0 || pending_svc || run_region_active ||
-                count == 0 || count > MAX_RUN_REGION_TBS) {
+                pending_stores->len != 0 || count == 0 ||
+                count > MAX_RUN_REGION_TBS) {
                 protocol_failure("invalid run-region command state or count");
             }
             for (size_t index = 16; index < COMMAND_SIZE; index++) {
@@ -1643,11 +1650,20 @@ static void command_loop(unsigned int cpu_index)
             for (uint32_t index = 0; index < count; index++) {
                 const uint8_t *entry = payload +
                     (size_t)index * RUN_REGION_ENTRY_SIZE;
+                uint64_t pc = get_u64_le(entry);
+                uint64_t last_pc = get_u64_le(entry + 8);
+                uint64_t instruction_count = get_u64_le(entry + 16);
+                if ((pc & 3) || instruction_count == 0 ||
+                    instruction_count > 512 ||
+                    instruction_count - 1 > (UINT64_MAX - pc) / 4 ||
+                    last_pc != pc + (instruction_count - 1) * 4) {
+                    protocol_failure("invalid run-region TB descriptor");
+                }
                 run_region[index] = (RunRegionEntry) {
-                    get_u64_le(entry), get_u64_le(entry + 8),
-                    get_u64_le(entry + 16),
+                    pc, last_pc, instruction_count,
                 };
             }
+            clear_private_inventory();
             run_region_count = count;
             run_region_index = 0;
             run_region_active = true;
@@ -1799,7 +1815,6 @@ static void execute_translation_block(unsigned int cpu_index, void *userdata)
             skip_boundary = true;
         } else {
             run_region_active = false;
-            flush_pending_events(cpu_index, metadata->first_pc);
         }
     }
 
