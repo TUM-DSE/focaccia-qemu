@@ -621,8 +621,7 @@ static void initialize_vcpu(qemu_plugin_id_t id, unsigned int vcpu_index)
         CAP_PLAN_RECLAMATION | CAP_BATCH_CAPTURE;
     if (online_blocks && online_store_footprint &&
         strcmp(target_name, "aarch64") == 0 &&
-        target_endianness == TARGET_LITTLE_ENDIAN && !dmb_trace_enabled &&
-        !async_signal_enabled && !automatic_snapshots) {
+        target_endianness == TARGET_LITTLE_ENDIAN && !automatic_snapshots) {
         capabilities |= CAP_RUN_REGION;
     }
     if (online_blocks && strcmp(target_name, "aarch64") == 0 &&
@@ -1628,8 +1627,7 @@ static void command_loop(unsigned int cpu_index)
             uint8_t payload[MAX_RUN_REGION_TBS * RUN_REGION_ENTRY_SIZE];
             if (!online_blocks || !online_store_footprint ||
                 strcmp(target_name, "aarch64") != 0 ||
-                target_endianness != TARGET_LITTLE_ENDIAN || dmb_trace_enabled ||
-                async_signal_enabled || automatic_snapshots ||
+                target_endianness != TARGET_LITTLE_ENDIAN || automatic_snapshots ||
                 !(capabilities & CAP_RUN_REGION) || !at_tb_boundary ||
                 current_event_kind != EVENT_TRANSLATION_BLOCK ||
                 current_event_vcpu != cpu_index || !footprint_drained ||
@@ -1805,7 +1803,19 @@ static void execute_translation_block(unsigned int cpu_index, void *userdata)
             run_region[run_region_index].last_pc == metadata->last_pc &&
             run_region[run_region_index].instruction_count ==
                 metadata->instruction_count;
-        if (!store_footprint_count && matches && !metadata->svc) {
+        bool trace_is_plain = !dmb_trace_enabled;
+        if (dmb_trace_enabled && dmb_active->valid &&
+            dmb_active->sequence == event_sequence) {
+            trace_is_plain = true;
+            for (uint32_t index = 0; index < dmb_active->count; index++) {
+                if (dmb_active->rows[index].kind == FOC_DMB_BARRIER) {
+                    trace_is_plain = false;
+                    break;
+                }
+            }
+        }
+        if (!store_footprint_count && matches && !metadata->svc &&
+            trace_is_plain) {
             if (event_sequence == UINT64_MAX || event_epoch == UINT64_MAX) {
                 protocol_failure("run-region event identity overflow");
             }
@@ -1829,6 +1839,11 @@ static void execute_translation_block(unsigned int cpu_index, void *userdata)
     at_tb_boundary = true;
     SnapshotPlan *plan = g_hash_table_lookup(snapshot_plans, &boundary_pc);
     if (skip_boundary) {
+        if (dmb_trace_enabled) {
+            foc_dmb_begin(dmb_active, event_sequence, metadata->first_pc,
+                          metadata->last_pc, metadata->instruction_count,
+                          metadata->code_sha256);
+        }
         at_tb_boundary = false;
         previous_boundary_pc = boundary_pc;
         return;
