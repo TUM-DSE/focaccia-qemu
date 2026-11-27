@@ -385,7 +385,8 @@ static bool private_ram_service_page(const PageFlagsNode *p, const IntervalTreeN
 }
 
 static bool private_ram_collect_locked(GArray *mappings, uint64_t max_bytes,
-                                       uint32_t max_mappings, uint64_t *total)
+                                       uint32_t max_mappings, uint64_t *total,
+                                       bool writable_only)
 {
     IntervalTreeNode *n;
     assert_memory_lock();
@@ -401,6 +402,11 @@ static bool private_ram_collect_locked(GArray *mappings, uint64_t max_bytes,
         if (private_ram_service_page(p, n)) continue;
         if ((p->flags & (PAGE_MAP_PRIVATE | PAGE_MAP_SHARED)) != PAGE_MAP_PRIVATE ||
             (p->flags & PAGE_EXEC_SERVICE) || n->last == UINT64_MAX) return false;
+        /* Validate ownership for every private mapping, but include only
+         * guest-writable mappings. PAGE_WRITE may be cleared by QEMU's
+         * internal TB write protection; PAGE_WRITE_ORG retains the guest
+         * permission and excludes mappings made read-only by mprotect. */
+        if (writable_only && !(p->flags & PAGE_WRITE_ORG)) continue;
         uint64_t size = (uint64_t)n->last - n->start + 1;
         if (!size || size > max_bytes - *total) return false;
         uintptr_t host = (uintptr_t)g2h_untagged(n->start);
@@ -519,16 +525,16 @@ bool qemu_plugin_private_ram_inventory(GArray *mappings, uint64_t max_bytes,
     g_assert(current_cpu && mappings && generation);
     *generation = 0;
     mmap_lock();
-    captured = private_ram_collect_locked(mappings, max_bytes, max_mappings, &total);
+    captured = private_ram_collect_locked(mappings, max_bytes, max_mappings, &total, false);
     if (captured) *generation = mapping_observation_generation;
     else g_array_set_size(mappings, 0);
     mmap_unlock();
     return captured;
 }
 
-bool qemu_plugin_private_ram_snapshot(GArray *mappings, GByteArray *memory,
-                                     uint64_t max_bytes, uint32_t max_mappings,
-                                     uint64_t *generation)
+static bool private_ram_snapshot(GArray *mappings, GByteArray *memory,
+                                  uint64_t max_bytes, uint32_t max_mappings,
+                                  uint64_t *generation, bool writable_only)
 {
     bool success = false;
     uint64_t total = 0, captured_generation = 0;
@@ -543,7 +549,7 @@ bool qemu_plugin_private_ram_snapshot(GArray *mappings, GByteArray *memory,
         max_mappings == 0 || max_mappings > 4096 ||
         g_array_get_element_size(mappings) != sizeof(qemu_plugin_guest_mapping)) return false;
     mmap_lock();
-    if (!private_ram_collect_locked(mappings, max_bytes, max_mappings, &total)) goto out;
+    if (!private_ram_collect_locked(mappings, max_bytes, max_mappings, &total, writable_only)) goto out;
     captured_generation = mapping_observation_generation;
     reader_fd = qemu_private_ram_open_owned(owner);
     if (reader_fd < 0) {
@@ -590,6 +596,22 @@ out:
     }
     mmap_unlock();
     return success;
+}
+
+bool qemu_plugin_private_ram_snapshot(GArray *mappings, GByteArray *memory,
+                                     uint64_t max_bytes, uint32_t max_mappings,
+                                     uint64_t *generation)
+{
+    return private_ram_snapshot(mappings, memory, max_bytes, max_mappings,
+                                generation, false);
+}
+
+bool qemu_plugin_private_writable_ram_snapshot(GArray *mappings, GByteArray *memory,
+                                              uint64_t max_bytes, uint32_t max_mappings,
+                                              uint64_t *generation)
+{
+    return private_ram_snapshot(mappings, memory, max_bytes, max_mappings,
+                                generation, true);
 }
 
 int walk_memory_regions(void *priv, walk_memory_regions_fn fn)
