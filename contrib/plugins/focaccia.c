@@ -133,7 +133,9 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
  * by the DC ZVA footprint and live set_tid replay observers layered on this
  * plugin. CAP_RISCV_FP covers f0..f31 and the fflags/frm/fcsr CSRs. ECALL
  * boundaries reuse the shared syscall producers but carry their own event
- * kinds, so a peer never mistakes them for AArch64 SVC events. */
+ * kinds, so a peer never mistakes them for AArch64 SVC events. CAP_VECTOR
+ * on riscv64 means the V state: v0..v31 (VLEN bits each) and the vector CSRs
+ * vtype, vl, vstart, vcsr, vxrm and vxsat of QEMU's dynamic CSR feature. */
 #define CAP_RISCV_FP (1ull << 22)
 #define CAP_RISCV_ECALL (1ull << 23)
 #define EVENT_RISCV_ECALL_ENTRY 7u
@@ -162,6 +164,12 @@ static const char *const riscv_fp_registers[32] = {
 
 /* RV64GC instruction length from its lowest byte: 16-bit RVC when the two
  * low bits are not 11, otherwise 32-bit. Longer encodings are not RV64GC. */
+/* The vector CSRs of QEMU's dynamic CSR feature, present when the CPU has
+ * Zve32x (and so V). vlenb is a constant of the -cpu and not state. */
+static const char *const riscv_vector_csrs[6] = {
+    "vtype", "vl", "vstart", "vcsr", "vxrm", "vxsat",
+};
+
 static unsigned int riscv_instruction_length(uint8_t low)
 {
     if ((low & 3u) != 3u) return 2;
@@ -704,9 +712,18 @@ static void initialize_vcpu(qemu_plugin_id_t id, unsigned int vcpu_index)
         bool status = g_hash_table_lookup(registers, "fflags") != NULL &&
             g_hash_table_lookup(registers, "frm") != NULL &&
             g_hash_table_lookup(registers, "fcsr") != NULL;
+        bool vector = true;
+        for (size_t i = 0; i < G_N_ELEMENTS(riscv_vector_csrs); i++) {
+            vector &= g_hash_table_lookup(registers, riscv_vector_csrs[i]) != NULL;
+        }
+        for (int i = 0; i < 32; i++) {
+            g_autofree char *name = g_strdup_printf("v%d", i);
+            vector &= g_hash_table_lookup(registers, name) != NULL;
+        }
         if (integer) capabilities |= CAP_INTEGER | CAP_RISCV_ECALL;
         if (status) capabilities |= CAP_STATUS;
         if (fp && status) capabilities |= CAP_RISCV_FP;
+        if (vector) capabilities |= CAP_VECTOR;
     } else {
         if (g_hash_table_lookup(registers, "x0") != NULL &&
             g_hash_table_lookup(registers, "x8") != NULL) {
