@@ -110,12 +110,21 @@
           cp ${./contrib/plugins/focaccia.c} "$out/contrib/plugins/focaccia.c"
           cp ${./contrib/plugins/focaccia-plan.c} "$out/contrib/plugins/focaccia-plan.c"
           cp ${./contrib/plugins/focaccia-plan.h} "$out/contrib/plugins/focaccia-plan.h"
+          cp ${./contrib/plugins/focaccia-riscv.h} "$out/contrib/plugins/focaccia-riscv.h"
         '';
 
         default = referenceQemu;
       };
 
       checks = pkgs.lib.optionalAttrs (system == "aarch64-linux") {
+        riscv64-instruction-extents = pkgs.runCommand "riscv64-instruction-extents"
+          { nativeBuildInputs = [ pkgs.gcc ]; }
+          ''
+            cc -Wall -Wextra -Werror ${./tests/plugin/riscv64-instruction-extents.c} \
+              -I${./contrib/plugins} -o test-extents
+            ./test-extents
+            touch "$out"
+          '';
         issue-2248-optimizer-fidelity = pkgs.runCommand
           "issue-2248-optimizer-fidelity"
           { nativeBuildInputs = [ pkgs.gcc ]; }

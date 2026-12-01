@@ -172,20 +172,11 @@ static const char *const riscv_fp_registers[32] = {
     "ft10", "ft11",
 };
 
-/* RV64GC instruction length from its lowest byte: 16-bit RVC when the two
- * low bits are not 11, otherwise 32-bit. Longer encodings are not RV64GC. */
 /* The vector CSRs of QEMU's dynamic CSR feature, present when the CPU has
  * Zve32x (and so V). vlenb is a constant of the -cpu and not state. */
 static const char *const riscv_vector_csrs[6] = {
     "vtype", "vl", "vstart", "vcsr", "vxrm", "vxsat",
 };
-
-static unsigned int riscv_instruction_length(uint8_t low)
-{
-    if ((low & 3u) != 3u) return 2;
-    if ((low & 0x1cu) != 0x1cu) return 4;
-    return 0;
-}
 
 static const uint8_t protocol_magic[8] = {
     'F', 'O', 'C', 'P', 'L', 'U', 'G', 0,
@@ -436,6 +427,8 @@ static G_NORETURN void protocol_failure(const char *message)
     }
     _exit(PROTOCOL_FAILURE_STATUS);
 }
+
+#include "focaccia-riscv.h"
 
 static bool parse_address(const char *text, uint64_t *result)
 {
@@ -2165,11 +2158,10 @@ static void instrument_translation_block(
             }
             if (target_riscv64) {
                 uint8_t low = 0;
-                if (qemu_plugin_insn_data(qemu_plugin_tb_get_insn(translation_block, index),
-                                          &low, sizeof(low)) != sizeof(low) ||
-                    instruction_size != riscv_instruction_length(low)) {
-                    protocol_failure("RISC-V instruction extent differs from its encoding length");
-                }
+                bool available = qemu_plugin_insn_data(
+                    qemu_plugin_tb_get_insn(translation_block, index),
+                    &low, sizeof(low)) == sizeof(low);
+                check_riscv_instruction_extent(instruction_size, low, available, true);
             }
             if (vdso) {
                 uint8_t code[4];
@@ -2245,12 +2237,10 @@ static void instrument_translation_block(
                 svc = (opcode & 0xffe0001fu) == 0xd4000001u;
             }
         } else if (target_riscv64) {
-            uint8_t bytes[4];
+            uint8_t bytes[4] = {0};
             size_t size = qemu_plugin_insn_size(instruction);
-            if (size == 0 || qemu_plugin_insn_data(instruction, bytes, 1) != 1 ||
-                size != riscv_instruction_length(bytes[0])) {
-                protocol_failure("RISC-V instruction extent differs from its encoding length");
-            }
+            bool available = qemu_plugin_insn_data(instruction, bytes, 1) == 1;
+            check_riscv_instruction_extent(size, bytes[0], available, false);
             svc = size == 4 &&
                 qemu_plugin_insn_data(instruction, bytes, sizeof(bytes)) == sizeof(bytes) &&
                 get_u32_le(bytes) == RISCV_ECALL_OPCODE;
