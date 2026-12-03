@@ -31,6 +31,11 @@ uint32_t qemu_plugin_memory_permissions_vaddr(uint64_t addr, size_t len)
     return UINT32_MAX;
 }
 
+long qemu_plugin_fork_guest_copy(void)
+{
+    return -1;
+}
+
 bool qemu_plugin_observe_bti_page(uint64_t pc, QemuPluginBtiPage *result)
 {
     (void)pc;
