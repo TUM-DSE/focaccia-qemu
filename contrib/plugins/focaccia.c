@@ -10,6 +10,11 @@
 #include <sys/sysmacros.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
+#include <sys/wait.h>
+#include <signal.h>
+#include <pthread.h>
+#include <inttypes.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <qemu-plugin.h>
@@ -124,6 +129,17 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 #define COMMAND_ASYNC_SIGNAL_TRACE 20u
 #define ASYNC_SIGNAL_HEADER_SIZE 96u
 #define CAP_BATCH_CAPTURE (1ull << 23)
+/* Pipelined validation: fork a frozen copy of the guest at a TB boundary
+ * (COMMAND_FORK now, COMMAND_RUN_AHEAD at listed future boundaries while the
+ * parent runs without per-TB stops). A forked copy connects to
+ * "<socket>.fork-<token>", re-sends the boundary event and then behaves like
+ * a lockstep plugin, except that it never executes a system call. */
+#define CAP_FORK (1ull << 24)
+#define COMMAND_FORK 24u
+#define COMMAND_RUN_AHEAD 25u
+#define MAX_RUN_AHEAD_FORKS 4096u
+#define RUN_AHEAD_ENTRY_SIZE 16u
+#define FORK_ACK_SIZE 16u
 
 #define EVENT_CUTPOINT 1u
 #define EVENT_STORE 2u
@@ -293,6 +309,17 @@ typedef struct {
 static RunRegionEntry run_region[MAX_RUN_REGION_TBS];
 static uint32_t run_region_count, run_region_index;
 static bool run_region_active;
+typedef struct {
+    uint64_t sequence;
+    uint64_t token;
+} RunAheadFork;
+static RunAheadFork *run_ahead_forks;
+static uint32_t run_ahead_count, run_ahead_index;
+static uint64_t run_ahead_stop;
+static bool run_ahead_active;
+static bool forked_copy;
+static char *base_socket_path;
+static uint8_t last_event[EVENT_SIZE];
 
 static GHashTable *registers;
 static struct qemu_plugin_scoreboard *scoreboard;
@@ -631,6 +658,10 @@ static void initialize_vcpu(qemu_plugin_id_t id, unsigned int vcpu_index)
         capabilities |= CAP_GUEST_LOGICAL_SIGNAL | CAP_GUEST_LOGICAL_SIGNAL_V2;
     }
     if (online_store_footprint) capabilities |= CAP_STORE_FOOTPRINT;
+    if (online_blocks && online_store_footprint && strcmp(target_name, "x86_64") == 0 &&
+        !dmb_trace_enabled && !async_signal_enabled) {
+        capabilities |= CAP_FORK;
+    }
     if (dmb_trace_enabled) capabilities |= CAP_DMB_TRACE | CAP_DMB_SVC_PREFIX;
     if (async_signal_enabled) capabilities |= CAP_ASYNC_SIGNAL_TRACE;
     if (online_blocks && strcmp(target_name, "aarch64") == 0 &&
@@ -1561,6 +1592,99 @@ static void capture_batch(unsigned int cpu_index, const uint8_t *command)
     }
 }
 
+/* The copy: a fresh lockstep session on "<socket>.fork-<token>", starting at
+ * the boundary it was forked at, with no inherited plans or footprint. */
+static void become_copy(uint64_t token, bool resend)
+{
+    struct sockaddr_un address;
+    forked_copy = true;
+    close(socket_fd);
+    socket_fd = -1;
+    g_free(socket_path);
+    socket_path = g_strdup_printf("%s.fork-%" PRIu64, base_socket_path, token);
+    if (strlen(socket_path) >= sizeof(address.sun_path)) {
+        protocol_failure("forked copy socket path is too long");
+    }
+    run_ahead_active = false;
+    run_region_active = false;
+    g_free(run_ahead_forks);
+    run_ahead_forks = NULL;
+    run_ahead_count = run_ahead_index = 0;
+    g_hash_table_remove_all(snapshot_plans);
+    snapshot_generation_floor = snapshot_max_generation = 0;
+    previous_boundary_pc = UINT64_MAX;
+    store_footprint_count = 0;
+    footprint_drained = false;
+    footprint_from_sequence = event_sequence;
+    footprint_from_epoch = event_epoch;
+    clear_private_inventory();
+    connect_to_validator();
+    if (resend && !write_full(socket_fd, last_event, sizeof(last_event))) {
+        protocol_failure("forked copy could not re-send its boundary event");
+    }
+}
+
+/* Fork a frozen copy of the guest at the current TB boundary. Returns the
+ * copy's pid in QEMU and 0 in the copy (then connected to its validator).
+ * The copy is a grandchild: the intermediate process exits at once and is
+ * reaped here with SIGCHLD blocked and its pending SIGCHLD consumed, so the
+ * guest never gains a child and no host SIGCHLD reaches its signal queue
+ * (QEMU's other threads block all signals). */
+static pid_t fork_copy(uint64_t token, bool resend)
+{
+    int pipe_fds[2];
+    sigset_t block, old;
+    int status = 0;
+    pid_t copy = -1;
+    struct timespec zero = { 0, 0 };
+
+    if (forked_copy || !(capabilities & CAP_FORK) || token == 0) {
+        protocol_failure("guest copy fork is unavailable");
+    }
+    if (base_socket_path == NULL) base_socket_path = g_strdup(socket_path);
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pipe_fds) != 0) {
+        protocol_failure("guest copy fork socket pair failed");
+    }
+    sigemptyset(&block);
+    sigaddset(&block, SIGCHLD);
+    pthread_sigmask(SIG_BLOCK, &block, &old);
+    pid_t middle = (pid_t)qemu_plugin_fork_guest_copy();
+    if (middle < 0) protocol_failure("guest copy fork failed");
+    if (middle == 0) {
+        pid_t grandchild = (pid_t)qemu_plugin_fork_guest_copy();
+        if (grandchild != 0) {
+            bool written = write_full(pipe_fds[1], &grandchild, sizeof(grandchild));
+            _exit(grandchild < 0 || !written ? 1 : 0);
+        }
+        close(pipe_fds[0]);
+        close(pipe_fds[1]);
+        pthread_sigmask(SIG_SETMASK, &old, NULL);
+        become_copy(token, resend);
+        return 0;
+    }
+    close(pipe_fds[1]);
+    if (!read_full(pipe_fds[0], &copy, sizeof(copy))) copy = -1;
+    close(pipe_fds[0]);
+    while (waitpid(middle, &status, 0) < 0) {
+        if (errno != EINTR) protocol_failure("guest copy fork could not be reaped");
+    }
+    while (sigtimedwait(&block, NULL, &zero) > 0) {
+    }
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    if (copy <= 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        protocol_failure("guest copy fork failed");
+    }
+    return copy;
+}
+
+static bool fork_ready(unsigned int cpu_index)
+{
+    return online_blocks && online_store_footprint && (capabilities & CAP_FORK) &&
+        !forked_copy && at_tb_boundary && current_event_kind == EVENT_TRANSLATION_BLOCK &&
+        current_event_vcpu == cpu_index && footprint_drained && !pending_svc &&
+        !run_region_active && !run_ahead_active && pending_stores->len == 0;
+}
+
 static void command_loop(unsigned int cpu_index)
 {
     uint8_t command[COMMAND_SIZE];
@@ -1676,6 +1800,55 @@ static void command_loop(unsigned int cpu_index)
             at_tb_boundary = false;
             return;
         }
+        case COMMAND_FORK: {
+            uint8_t acknowledgement[FORK_ACK_SIZE] = {0};
+            uint64_t token = get_u64_le(command + 8);
+            for (size_t index = 16; index < COMMAND_SIZE; index++) {
+                if (command[index] != 0) protocol_failure("fork reserved bytes are nonzero");
+            }
+            if (!fork_ready(cpu_index)) protocol_failure("invalid fork command state");
+            pid_t copy = fork_copy(token, true);
+            if (copy == 0) break;
+            acknowledgement[0] = RESPONSE_OK;
+            put_u64_le(acknowledgement + 8, (uint64_t)copy);
+            if (!write_full(socket_fd, acknowledgement, sizeof(acknowledgement))) {
+                protocol_failure("unable to acknowledge fork");
+            }
+            break;
+        }
+        case COMMAND_RUN_AHEAD: {
+            uint32_t count = get_u32_le(command + 8);
+            uint64_t stop = get_u64_le(command + 16);
+            uint64_t previous = event_sequence;
+            if (get_u32_le(command + 12) != 0 || get_u64_le(command + 24) != 0 ||
+                !fork_ready(cpu_index) || count > MAX_RUN_AHEAD_FORKS ||
+                (stop != 0 && stop <= event_sequence)) {
+                protocol_failure("invalid run-ahead command state");
+            }
+            g_free(run_ahead_forks);
+            run_ahead_forks = g_new0(RunAheadFork, count ? count : 1);
+            for (uint32_t index = 0; index < count; index++) {
+                uint8_t entry[RUN_AHEAD_ENTRY_SIZE];
+                if (!read_full(socket_fd, entry, sizeof(entry))) {
+                    protocol_failure("short run-ahead fork list");
+                }
+                RunAheadFork *fork_point = &run_ahead_forks[index];
+                fork_point->sequence = get_u64_le(entry);
+                fork_point->token = get_u64_le(entry + 8);
+                if (fork_point->sequence <= event_sequence || fork_point->sequence < previous ||
+                    fork_point->token == 0 || (stop != 0 && fork_point->sequence > stop)) {
+                    protocol_failure("invalid run-ahead fork point");
+                }
+                previous = fork_point->sequence;
+            }
+            clear_private_inventory();
+            run_ahead_count = count;
+            run_ahead_index = 0;
+            run_ahead_stop = stop;
+            run_ahead_active = true;
+            at_tb_boundary = false;
+            return;
+        }
         case COMMAND_STEP:
             clear_private_inventory();
             if (online_store_footprint && !footprint_drained) {
@@ -1723,6 +1896,7 @@ static void send_event_wait(unsigned int cpu_index, uint8_t kind, uint64_t pc,
     put_u64_le(event + 40, size);
     put_u64_le(event + 48, auxiliary);
     if (value != NULL) memcpy(event + 56, value, 16);
+    memcpy(last_event, event, sizeof(last_event));
     if (!write_full(socket_fd, event, sizeof(event))) {
         protocol_failure("unable to send ordered event");
     }
@@ -1743,6 +1917,7 @@ static void observe_async_signal(unsigned int cpu_index, uint32_t stage,
     (void)userdata;
     if (finished) return;
     run_region_active = false;
+    run_ahead_active = false;
     if (!async_signal_enabled || cpu_index || !event_sequence || !state ||
         state->version != 1 || stage < 1 || stage > 6 ||
         state->valid != (stage <= 3 ? 7u : 5u))
@@ -1804,6 +1979,35 @@ static void execute_translation_block(unsigned int cpu_index, void *userdata)
     bool skip_boundary = false;
     if (finished) return;
     if (metadata->pinned_vdso) verify_pinned_vdso();
+
+    if (run_ahead_active) {
+        /* No stop and no footprint: forked copies validate these TBs. Every
+         * TB still takes one sequence/epoch, as a lockstep stop would. */
+        bool copy = false;
+        if (event_sequence == UINT64_MAX || event_epoch == UINT64_MAX) {
+            protocol_failure("run-ahead event identity overflow");
+        }
+        uint64_t next = event_sequence + 1;
+        while (run_ahead_index < run_ahead_count &&
+               run_ahead_forks[run_ahead_index].sequence == next) {
+            uint64_t token = run_ahead_forks[run_ahead_index++].token;
+            if (fork_copy(token, false) == 0) {
+                copy = true;
+                break;
+            }
+        }
+        if (!copy) {
+            if (next != run_ahead_stop) {
+                event_sequence = next;
+                event_epoch++;
+                online_tb_last_pc = metadata->last_pc;
+                boundary_pc = metadata->first_pc;
+                previous_boundary_pc = boundary_pc;
+                return;
+            }
+            run_ahead_active = false;
+        }
+    }
 
     if (run_region_active) {
         bool matches = run_region_index < run_region_count &&
@@ -1933,9 +2137,14 @@ static void syscall_entry(qemu_plugin_id_t id, unsigned int cpu_index,
     }
     if (!online_blocks || finished) return;
     run_region_active = false;
+    run_ahead_active = false;
     if (pending_svc) protocol_failure("nested online syscall entry");
     send_event(cpu_index, EVENT_AARCH64_SVC_ENTRY, online_tb_last_pc,
                argument0, 0, (uint64_t)number, NULL);
+    if (forked_copy) {
+        /* A forked copy observes the entry but never performs the call. */
+        _exit(0);
+    }
     pending_svc = true;
     pending_svc_pc = online_tb_last_pc;
 }
@@ -1950,6 +2159,7 @@ static void syscall_return(qemu_plugin_id_t id, unsigned int cpu_index,
         atomic_syscall_pending = false;
     }
     if (!online_blocks || finished) return;
+    if (forked_copy) protocol_failure("forked guest copy returned from a system call");
     if (!pending_svc) protocol_failure("online syscall return without entry");
     send_event(cpu_index, EVENT_AARCH64_SVC_SUCCESSOR, 0,
                pending_svc_pc, 0, (uint64_t)result, NULL);
@@ -1967,7 +2177,7 @@ static void record_store_footprint(unsigned int cpu_index,
 {
     unsigned int shift = qemu_plugin_mem_size_shift(info);
     (void)userdata;
-    if (finished) return;
+    if (finished || run_ahead_active) return;
     if (cpu_index != 0 || event_sequence == 0 || shift > 4 ||
         store_footprint_count == MAX_STORE_FOOTPRINT) {
         protocol_failure("invalid or overflowing store footprint");

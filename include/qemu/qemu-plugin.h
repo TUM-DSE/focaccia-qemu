@@ -930,6 +930,20 @@ QEMU_PLUGIN_API
 uint32_t qemu_plugin_memory_permissions_vaddr(uint64_t addr, size_t len);
 
 /**
+ * qemu_plugin_fork_guest_copy() - fork the user-mode emulator at a callback
+ *
+ * fork(2) from a vCPU callback (inside cpu_exec's RCU read-side critical
+ * section). The calling thread leaves its RCU read sections for the fork, so
+ * the RCU atfork handlers neither wait for this thread as a reader (parent)
+ * nor register it while it reads (child), and re-enters them after. Only for
+ * single-vCPU user emulation; the child is a frozen copy of the guest that
+ * continues from the same callback. Returns the child's pid in the parent, 0
+ * in the child and -1 on failure (or in system emulation).
+ */
+QEMU_PLUGIN_API
+long qemu_plugin_fork_guest_copy(void);
+
+/**
  * qemu_plugin_private_ram_snapshot() - complete bounded user guest RAM evidence
  * @mappings: empty/output GArray of qemu_plugin_guest_mapping
  * @memory: empty/output concatenated observer bytes (including PROT_NONE guards)

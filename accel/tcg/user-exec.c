@@ -658,6 +658,23 @@ void page_dump(FILE *f)
     walk_memory_regions(f, dump_region);
 }
 
+long qemu_plugin_fork_guest_copy(void)
+{
+    struct rcu_reader_data *reader = get_ptr_rcu_reader();
+    unsigned depth = reader->depth;
+    pid_t pid;
+
+    g_assert(current_cpu);
+    for (unsigned index = 0; index < depth; index++) {
+        rcu_read_unlock();
+    }
+    pid = fork();
+    for (unsigned index = 0; index < depth; index++) {
+        rcu_read_lock();
+    }
+    return pid;
+}
+
 uint32_t qemu_plugin_memory_permissions_vaddr(uint64_t addr, size_t len)
 {
     uint32_t result = 15;
