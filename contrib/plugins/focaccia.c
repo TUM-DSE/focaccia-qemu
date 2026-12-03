@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <fcntl.h>
 #include <glib.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1597,7 +1598,14 @@ static void capture_batch(unsigned int cpu_index, const uint8_t *command)
 static void become_copy(uint64_t token, bool resend)
 {
     struct sockaddr_un address;
+    int null_fd = open("/dev/null", O_RDWR);
     forked_copy = true;
+    /* The guest's standard streams are the emulator's: a copy (which never
+     * performs a guest system call) must not add to them. */
+    if (null_fd < 0 || dup2(null_fd, STDOUT_FILENO) < 0 || dup2(null_fd, STDERR_FILENO) < 0) {
+        _exit(PROTOCOL_FAILURE_STATUS);
+    }
+    close(null_fd);
     close(socket_fd);
     socket_fd = -1;
     g_free(socket_path);
