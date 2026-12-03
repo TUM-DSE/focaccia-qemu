@@ -134,9 +134,9 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
  * parent runs without per-TB stops). A forked copy connects to
  * "<socket>.fork-<token>", re-sends the boundary event and then behaves like
  * a lockstep plugin, except that it never executes a system call. */
-#define CAP_FORK (1ull << 24)
-#define COMMAND_FORK 24u
-#define COMMAND_RUN_AHEAD 25u
+#define CAP_FORK (1ull << 28)
+#define COMMAND_FORK 26u
+#define COMMAND_RUN_AHEAD 27u
 #define MAX_RUN_AHEAD_FORKS 4096u
 #define RUN_AHEAD_ENTRY_SIZE 16u
 #define FORK_ACK_SIZE 16u
@@ -658,10 +658,6 @@ static void initialize_vcpu(qemu_plugin_id_t id, unsigned int vcpu_index)
         capabilities |= CAP_GUEST_LOGICAL_SIGNAL | CAP_GUEST_LOGICAL_SIGNAL_V2;
     }
     if (online_store_footprint) capabilities |= CAP_STORE_FOOTPRINT;
-    if (online_blocks && online_store_footprint && strcmp(target_name, "x86_64") == 0 &&
-        !dmb_trace_enabled && !async_signal_enabled) {
-        capabilities |= CAP_FORK;
-    }
     if (dmb_trace_enabled) capabilities |= CAP_DMB_TRACE | CAP_DMB_SVC_PREFIX;
     if (async_signal_enabled) capabilities |= CAP_ASYNC_SIGNAL_TRACE;
     if (online_blocks && strcmp(target_name, "aarch64") == 0 &&
@@ -688,6 +684,10 @@ static void initialize_vcpu(qemu_plugin_id_t id, unsigned int vcpu_index)
         if (g_hash_table_lookup(registers, "eflags") != NULL) capabilities |= CAP_STATUS;
         if (g_hash_table_lookup(registers, "xmm0") != NULL) capabilities |= CAP_VECTOR;
         if (g_hash_table_lookup(registers, "fs_base") != NULL) capabilities |= CAP_TLS;
+        if (online_blocks && online_store_footprint && !dmb_trace_enabled &&
+            !async_signal_enabled) {
+            capabilities |= CAP_FORK;
+        }
     } else {
         if (g_hash_table_lookup(registers, "x0") != NULL &&
             g_hash_table_lookup(registers, "x8") != NULL) {
@@ -2141,12 +2141,12 @@ static void syscall_entry(qemu_plugin_id_t id, unsigned int cpu_index,
     if (pending_svc) protocol_failure("nested online syscall entry");
     send_event(cpu_index, EVENT_AARCH64_SVC_ENTRY, online_tb_last_pc,
                argument0, 0, (uint64_t)number, NULL);
+    pending_svc = true;
+    pending_svc_pc = online_tb_last_pc;
     if (forked_copy) {
         /* A forked copy observes the entry but never performs the call. */
         _exit(0);
     }
-    pending_svc = true;
-    pending_svc_pc = online_tb_last_pc;
 }
 
 static void syscall_return(qemu_plugin_id_t id, unsigned int cpu_index,
